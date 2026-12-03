@@ -41,6 +41,13 @@ can be found here.
 
 ChangeLog:
 
+- Dec. 4, 2026 - Luigi L - ver. 0.2.2: bug fixes
+  - TRIGGER_SOURCE=1 (uC) works again: since 0.2.0 the PWM was started and
+    immediately stopped (missing break). uC_FLASH_FREQ must still be set
+    (>0) before selecting source 1, otherwise no pulses and TRIG_SOURCE_ERR++
+  - SLAVE_ID via holding register 0 is changed only on a write; a read of
+    register 0 used to set the SLAVE_ID to 0 (board deaf until reset)
+  - ADC readout and LED current alarm run also with USE_SERIAL_1 = 0
 - Dec. 3, 2026 - Luigi L - ver. 0.2.1: Modbus robustness fixes
   - no blocking debug prints in the UART ISR (board stopped answering
     when there was traffic to other slave IDs)

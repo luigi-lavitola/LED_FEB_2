@@ -19,13 +19,15 @@
 
 // Firmware for the LED Driver Board -  Mach III revision
 // Changes history
+//      Dec.    4, 2026 - Luigi L - ver. 0.2.2: fix internal trigger, SLAVE_ID only on write, ADC monitoring always on
+//      Dec.    3, 2026 - Luigi L - ver. 0.2.1: Modbus robustness fixes
 //      Oct.   14, 2025 - Rolf S - ver. 0.2.0: add some safety checks
 //      Sept   16, 2025 - Rolf S - ver. 0.1.1: cleanup and imported to github
 //      August 10, 2025 - Rolf S - ver. 0.1.0: ported to M3,
 // currently, left 3 digits need to be in range of 0..9 only see (*1*)
 #define VERSION_MAYOR 0x0
 #define VERSION_MINOR 0x2
-#define VERSION_PATCH 0x1
+#define VERSION_PATCH 0x2
 
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
@@ -543,7 +545,11 @@ ModbusError myRegisterCallback(
       //  but is at index "0". All other holding registers start
       //  at index 40001. We also accept
       //  this command only if the old SLAVE_ID is 20, the default
-      if ( ( args->index == 0 ) && ( registers[H_LIGHTMODBUS_SLAVE_ID] == 20 ) )
+      //  NOTE: only on a write (W_CHECK is the first callback of a write).
+      //  Before 0.2.2 this ran for every query, so even a READ of holding
+      //  register 0 set the SLAVE_ID to 0 and the board stopped answering.
+      if ( ( args->query == MODBUS_REGQ_W_CHECK ) &&
+	   ( args->index == 0 ) && ( registers[H_LIGHTMODBUS_SLAVE_ID] == 20 ) )
 	{
 	  registers[H_LIGHTMODBUS_SLAVE_ID] = args->value;
 	  Transfer_SID_to_EEPROM(registers[H_LIGHTMODBUS_SLAVE_ID]);
@@ -657,6 +663,11 @@ ModbusError myRegisterCallback(
 		      // wrong input, increase error count
 		      inputRegisters[R_TRIG_SOURCE_ERR]++;
 		    }
+		  // select uC as trigger source (SEL1=0, SEL0=1)
+		  HAL_GPIO_WritePin (TRIG_SEL1_GPIO_Port, TRIG_SEL1_Pin, 0);
+		  HAL_GPIO_WritePin (TRIG_SEL0_GPIO_Port, TRIG_SEL0_Pin, 1);
+		  // no fall-through: case 0/2 stops the PWM (bug in 0.2.0)
+		  break;
 		  /*  else
 		      {
 		      // default 1MHz
@@ -1389,6 +1400,9 @@ void StartDefaultTask(void const * argument)
 #if USE_SERIAL_1
     serial_1_print(msg);
     serial_1_println(" in StartDefaultTask");
+#endif
+    // ADC monitoring and current alarm: always active, not only with the
+    //  debug console (before 0.2.2 it was inside #if USE_SERIAL_1)
     // reduce time here
     // add loop over ADC read imon
     for ( int i=0; i<40; ++i)
@@ -1404,8 +1418,6 @@ void StartDefaultTask(void const * argument)
 	osDelay(25);
       }
     // osDelay(1000);
-    // 
-#endif
   }
   /* USER CODE END 5 */
 }
