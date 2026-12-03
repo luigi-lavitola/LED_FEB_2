@@ -41,6 +41,14 @@ can be found here.
 
 ChangeLog:
 
+- Dec. 3, 2026 - Luigi L - ver. 0.2.1: Modbus robustness fixes
+  - no blocking debug prints in the UART ISR (board stopped answering
+    when there was traffic to other slave IDs)
+  - add HAL_UART_ErrorCallback: re-arm reception after overrun/framing errors
+  - RX buffer 16 -> 256 bytes (max RTU frame)
+  - MB_SLAVE_ERR (30007) / MB_GLOBAL_ERR (30008) now actually filled;
+    frames for other slave IDs are not counted as errors
+  - power_changed made volatile
 - Oct. 14, 2025 - Rolf S - ver. 0.2.0: add some safety checks
   - constantly monitor LED current and increase error count if above
     average over last 5 samples larger than ALARM_THRESHOLD (configurable)

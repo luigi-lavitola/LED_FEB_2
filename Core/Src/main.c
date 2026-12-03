@@ -25,7 +25,7 @@
 // currently, left 3 digits need to be in range of 0..9 only see (*1*)
 #define VERSION_MAYOR 0x0
 #define VERSION_MINOR 0x2
-#define VERSION_PATCH 0x0
+#define VERSION_PATCH 0x1
 
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
@@ -113,6 +113,9 @@ typedef enum {board, internal, external} trig_source;
 #define LIGHTMODBUS_SLAVE_ID    LED_FEB_MB_HOLD_BASE+H_LIGHTMODBUS_SLAVE_ID
 
 #define USE_SERIAL_1 1
+// debug prints from inside the Modbus callback (ISR context). They are
+//  blocking and delay the Modbus response by several ms: keep at 0
+#define USE_SERIAL_1_ISR 0
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -159,7 +162,9 @@ static uint8_t discreteInputs[REG_COUNT / 8]; // Each input corresponds to one b
 ModbusSlave slave;
 
 // RS enough I hope ...
-#define RXFRAMESIZE 16
+// max Modbus RTU frame is 256 bytes; a smaller buffer truncates long
+//  frames (also ones meant for other slaves) and leads to UART overrun
+#define RXFRAMESIZE 256
 uint8_t rxframe[RXFRAMESIZE];
 uint8_t length;
 
@@ -168,7 +173,7 @@ void* LED_GPIO[]    = {  LED_OE1_GPIO_Port,  LED_OE2_GPIO_Port,  LED_OE3_GPIO_Po
 			 LED_OE5_GPIO_Port,  LED_OE6_GPIO_Port,  LED_OE7_GPIO_Port };
 
 // indicator to trigger power on/off in startDefaultTask
-uint8_t power_changed=false;
+volatile uint8_t power_changed=false;
 
 // read / write slave ID from / to non-volotile RAM, based on
 // https://community.st.com/t5/stm32-mcus-products/how-to-used-internal-eeprom-read-and-write-operation-of/td-p/460192
@@ -226,31 +231,25 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t size_buffer)
   else {
   // RS Use Ser #endif
     if (huart == &huart1) {
+      // NOTE: this runs in ISR context. Nothing blocking (no serial_1_print)
+      //  in here, otherwise USART1 is not re-armed in time and overruns.
       err = modbusParseRequestRTU(&slave,
 				  registers[LIGHTMODBUS_SLAVE_ID - LED_FEB_MB_HOLD_BASE],
 				  rxframe, size_buffer);
       
       // Handle 'serious' errors such as memory allocation problems
       if (modbusGetGeneralError(err))
-        registers[R_LED_FEB_MB_GLOBAL_ERR]=err.error;
-      // Handle errors related to the structure of the request frame
-      // i.e. frames meant for other slaves, invalid CRC etc.
-      // Usually, though, you want to simply ignore these.
-      if (modbusGetRequestError(err))
-        {
-	  registers[R_LED_FEB_MB_SLAVE_ERR]=err.error;
-	  // handleRequestErrors(err);
-#if USE_SERIAL_1
-	  serial_1_println("modbus error");
-#endif
-	}
+        inputRegisters[R_LED_FEB_MB_GLOBAL_ERR]=err.error;
+      // Handle errors related to the structure of the request frame,
+      // e.g. invalid CRC. Frames meant for other slaves are normal bus
+      // traffic and are silently ignored.
+      if (modbusGetRequestError(err) && err.error != MODBUS_ERROR_ADDRESS)
+	inputRegisters[R_LED_FEB_MB_SLAVE_ERR]++;
       
       // If the function did not return an error, the response can be accessed and is ready to be sent
-      // to the master. The response frame can be acquired using modbusSlaveGetResponse()
-      // and is modbusSlaveGetResponseLength() bytes long. Beware that response frame can be empty
-      // in some cases!
-      if (modbusIsOk(err))
-        HAL_UART_Transmit(&huart1, modbusSlaveGetResponse(&slave), modbusSlaveGetResponseLength(&slave), 1000);
+      // to the master. The response frame can be empty (e.g. broadcast).
+      if (modbusIsOk(err) && modbusSlaveGetResponseLength(&slave))
+        HAL_UART_Transmit(&huart1, modbusSlaveGetResponse(&slave), modbusSlaveGetResponseLength(&slave), 100);
       
       HAL_UARTEx_ReceiveToIdle_IT(&huart1, rxframe, RXFRAMESIZE);
     }
@@ -258,6 +257,22 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t size_buffer)
     }
   // RS Use Ser #endif
   return;
+}
+
+// UART error (overrun, framing, noise, parity): the HAL aborts the
+//  interrupt-driven reception, so it has to be re-armed here, otherwise
+//  the UART stays deaf until reset.
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  __HAL_UART_CLEAR_FLAG(huart, UART_CLEAR_OREF | UART_CLEAR_FEF |
+			UART_CLEAR_NEF | UART_CLEAR_PEF);
+  if (huart == &huart1)
+    {
+      inputRegisters[R_LED_FEB_MB_SLAVE_ERR]++;
+      HAL_UARTEx_ReceiveToIdle_IT(&huart1, rxframe, RXFRAMESIZE);
+    }
+  else if (huart == &hlpuart1)
+    HAL_UARTEx_ReceiveToIdle_IT(&hlpuart1, (buf_1 + write_1_pos%N_BUF), 1);
 }
 
 /* USER CODE END PFP */
@@ -575,7 +590,7 @@ ModbusError myRegisterCallback(
           result->value = registers[new_index];
           break;
         case MODBUS_INPUT_REGISTER:
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 	  // serial_1_println("in callback r ir");
 #endif
 	  switch(args->index)
@@ -592,13 +607,13 @@ ModbusError myRegisterCallback(
           result->value = inputRegisters[new_index];
           break;
         case MODBUS_COIL:
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 	  // serial_1_println("in callback r c");
 #endif
           result->value = modbusMaskRead(coils, new_index);
           break;
         case MODBUS_DISCRETE_INPUT:
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 	  // serial_1_println("in callback r dc");
 #endif
           result->value = modbusMaskRead(discreteInputs, new_index);
@@ -608,13 +623,13 @@ ModbusError myRegisterCallback(
       
       // Write register, react to changes
     case MODBUS_REGQ_W:
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
       //   serial_1_println("in callback w");
 #endif
       switch (args->type)
 	{
         case MODBUS_HOLDING_REGISTER:
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 	  // serial_1_println("in callback w hr");
 #endif
           registers[args->index - LED_FEB_MB_HOLD_BASE] = args->value;
@@ -683,14 +698,14 @@ ModbusError myRegisterCallback(
 	    }
           break;
         case MODBUS_COIL:
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 	  // serial_1_println("in callback w c");
 #endif
           modbusMaskWrite(coils, args->index - LED_FEB_MB_COIL_BASE, args->value);
           switch(args->index)
 	    {
             case POWER_ON:
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 	      // serial_1_println("in callback w c P0");
 #endif
 	      // TTT
@@ -698,54 +713,54 @@ ModbusError myRegisterCallback(
 	      // FIXME: rest below can go, logic in StartDefaulTask
 	      if (args->value)
 		{
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 		  serial_1_println("in callback w c P1");
 #endif
 		  // power on will be issued later, in StartDefaultTask as it can
 		  //  take time for the full task to finish
 		  // TTT PowerOn();
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 		  serial_1_println("in callback w c P1b");
 #endif
 		}
               else
 		{
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 		  serial_1_println("in callback w c P2");
 #endif
 		  // power off will be issued later, in StartDefaultTask as it can
 		  //  take time for the full task to finish
 		  // TTT PowerOff();
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 		  serial_1_println("in callback w c P2b");
 #endif
 		}
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 	      serial_1_println("in callback w c P3");
 #endif
               break;
             case TRIGGER_ENABLE:
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 	      serial_1_println("in callback w c T");
 #endif
 	      HAL_GPIO_WritePin (TRIG_OE_GPIO_Port,
                                  TRIG_OE_Pin, args->value);
               break;
             case LED_BIAS_ENABLE:
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 	      serial_1_println("in callback w c L");
 #endif
 	      HAL_GPIO_WritePin (BIAS_ENABLE_LED_GPIO_Port,
 				 BIAS_ENABLE_LED_Pin, args->value);
               break;
             case FIRST_PULSE_FIX:
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 	      serial_1_println("in callback w c FFP");
 #endif
 	      // nothing to do, coil already set
               break;
             case RESET_ERROR_COUNT:
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
 	      serial_1_println("in callback w c REC");
 #endif
 	      for( int reg=R_LED_CURRENT_ERROR; reg <=R_LED_FEB_MB_GLOBAL_ERR; ++reg )
@@ -758,7 +773,7 @@ ModbusError myRegisterCallback(
 	}
       break;
     }
-#if USE_SERIAL_1
+#if USE_SERIAL_1_ISR
   //  serial_1_println("in callback done");
 #endif
   
@@ -789,6 +804,7 @@ ModbusSlave slave;
   */
 int main(void)
 {
+
   /* USER CODE BEGIN 1 */
   
   inputRegisters[11]=LED_FEB_MB_COIL_BASE;
@@ -801,23 +817,23 @@ int main(void)
     0x001*VERSION_PATCH;
   
   /* USER CODE END 1 */
-  
+
   /* MCU Configuration--------------------------------------------------------*/
-  
+
   /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
   HAL_Init();
-  
+
   /* USER CODE BEGIN Init */
   
   /* USER CODE END Init */
-  
+
   /* Configure the system clock */
   SystemClock_Config();
-  
+
   /* USER CODE BEGIN SysInit */
   
   /* USER CODE END SysInit */
-  
+
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_ADC_Init();
@@ -903,7 +919,7 @@ int main(void)
   // assert(modbusIsOk(err) && "modbusSlaveInit() failed");
   if(!modbusIsOk(err))
     {
-      registers[R_LED_FEB_MB_GLOBAL_ERR]=err.error;
+      inputRegisters[R_LED_FEB_MB_GLOBAL_ERR]=err.error;
 #if USE_SERIAL_1
       serial_1_println("Modbus error");
 #endif
@@ -1265,10 +1281,9 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(GPIOC, TRIG_OE_Pin|TRIG_SEL0_Pin|TRIG_SEL1_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, BOOST_ENABLE_Pin|SW_5V_ENABLE_Pin|
-		    BIAS_ENABLE_LED_Pin|IMON_RESET_Pin|
-		    LED_OE5_Pin, GPIO_PIN_RESET);
-  
+  HAL_GPIO_WritePin(GPIOA, BOOST_ENABLE_Pin|SW_5V_ENABLE_Pin|BIAS_ENABLE_LED_Pin|IMON_RESET_Pin
+                          |LED_OE5_Pin, GPIO_PIN_RESET);
+
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, LED_OE1_Pin|LED_OE2_Pin|LED_OE3_Pin|LED_OE6_Pin
                           |LED_OE7_Pin|LED_OE4_Pin|SW_3V3_ENABLE_Pin, GPIO_PIN_RESET);
@@ -1282,8 +1297,8 @@ static void MX_GPIO_Init(void)
 
   /*Configure GPIO pins : BOOST_ENABLE_Pin SW_5V_ENABLE_Pin BIAS_ENABLE_LED_Pin IMON_RESET_Pin
                            LED_OE5_Pin */
-  GPIO_InitStruct.Pin = BOOST_ENABLE_Pin|SW_5V_ENABLE_Pin|BIAS_ENABLE_LED_Pin
-    |IMON_RESET_Pin|LED_OE5_Pin;
+  GPIO_InitStruct.Pin = BOOST_ENABLE_Pin|SW_5V_ENABLE_Pin|BIAS_ENABLE_LED_Pin|IMON_RESET_Pin
+                          |LED_OE5_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
