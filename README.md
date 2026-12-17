@@ -28,6 +28,7 @@ can be found here.
 | TRIG_SOURCE_ERR       | 30006 | wrong trigger selected |
 | LED_FEB_MB_SLAVE_ERR  | 30007 | modbus slave errors |
 | LED_FEB_MB_GLOBAL_ERR | 30008 | modbus global errors |
+| TEMPERATURE           | 30009 | MCU internal temperature, 0.1 degC (signed) |
 
 ### Holding Registers
 | function | Modbus addresses | comment |
@@ -41,6 +42,13 @@ can be found here.
 
 ChangeLog:
 
+- Dec. 17, 2026 - Luigi L - ver. 0.3.0: MCU internal temperature
+  - new input register TEMPERATURE (30009): STM32 internal sensor, in 0.1 degC
+    as signed 16 bit (e.g. 253 = 25.3 degC), VDDA-compensated with VREFINT and
+    factory calibration, mean of 40 reads, updated about once per second.
+    It is the MCU die temperature, not the LED temperature.
+  - ADC sampling time 1.5 -> 160.5 cycles (needed by the temperature sensor;
+    common to all channels on STM32L0, so it also applies to 30002/30003)
 - Dec. 4, 2026 - Luigi L - ver. 0.2.2: bug fixes
   - TRIGGER_SOURCE=1 (uC) works again: since 0.2.0 the PWM was started and
     immediately stopped (missing break). uC_FLASH_FREQ must still be set

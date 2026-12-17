@@ -159,6 +159,17 @@ F=32MHz/2 / (W+1)
 
 Note, that the value will only be written if W>0.
 
+### Temperature
+ModBus Input Register TEMPERATURE (30009) holds the temperature of the MCU
+die, from the STM32 internal sensor, in units of 0.1 degC as a signed 16 bit
+value (e.g. 253 = 25.3 degC, 0xFFEC = -2.0 degC). The raw value is compensated
+for VDDA with the internal reference VREFINT and converted with the factory
+calibration points TS_CAL1 (30 degC) and TS_CAL2 (130 degC). It is the mean of
+the 40 ADC reads of one monitoring cycle, so it is updated about once per
+second; it reads 0 until the first update after reset.
+Note that it measures the MCU, not the LEDs: expect an offset and a delay
+with respect to the LED temperature.
+
 ### Reset Error Count
 To reset all error counts, write 1 into  ModBus Coil RESET_ERROR_COUNT
 

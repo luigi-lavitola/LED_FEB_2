@@ -19,6 +19,7 @@
 
 // Firmware for the LED Driver Board -  Mach III revision
 // Changes history
+//      Dec.   17, 2026 - Luigi L - ver. 0.3.0: MCU internal temperature in input register 30009
 //      Dec.    4, 2026 - Luigi L - ver. 0.2.2: fix internal trigger, SLAVE_ID only on write, ADC monitoring always on
 //      Dec.    3, 2026 - Luigi L - ver. 0.2.1: Modbus robustness fixes
 //      Oct.   14, 2025 - Rolf S - ver. 0.2.0: add some safety checks
@@ -26,8 +27,8 @@
 //      August 10, 2025 - Rolf S - ver. 0.1.0: ported to M3,
 // currently, left 3 digits need to be in range of 0..9 only see (*1*)
 #define VERSION_MAYOR 0x0
-#define VERSION_MINOR 0x2
-#define VERSION_PATCH 0x2
+#define VERSION_MINOR 0x3
+#define VERSION_PATCH 0x0
 
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
@@ -91,6 +92,7 @@ typedef enum {board, internal, external} trig_source;
 #define R_TRIG_SOURCE_ERR       5
 #define R_LED_FEB_MB_SLAVE_ERR  6
 #define R_LED_FEB_MB_GLOBAL_ERR 7
+#define R_TEMPERATURE           8   // MCU internal temperature, 0.1 degC, signed
 #define FIRMWARE_VERSION        LED_FEB_MB_INPR_BASE+R_FIRMWARE_VERSION
 #define LED_BIAS_ADC_READ       LED_FEB_MB_INPR_BASE+R2_LED_BIAS_ADC_READ
 #define IMON_ADC_READ           LED_FEB_MB_INPR_BASE+R2_IMON_ADC_READ
@@ -99,6 +101,7 @@ typedef enum {board, internal, external} trig_source;
 #define TRIG_SOURCE_ERR         LED_FEB_MB_INPR_BASE+R_TRIG_SOURCE_ERR
 #define LED_FEB_MB_SLAVE_ERR    LED_FEB_MB_INPR_BASE+R_LED_FEB_MB_SLAVE_ERR
 #define LED_FEB_MB_GLOBAL_ERR   LED_FEB_MB_INPR_BASE+R_LED_FEB_MB_GLOBAL_ERR
+#define TEMPERATURE             LED_FEB_MB_INPR_BASE+R_TEMPERATURE
 
 // holding registers
 #define H_TRIGGER_SOURCE        0
@@ -140,6 +143,19 @@ osThreadId defaultTaskHandle;
 
 uint16_t bias_adc[5];
 uint16_t imon_adc[5];
+
+// internal temperature sensor: raw ADC sums over one task cycle (40 reads)
+uint32_t vrefint_sum = 0;
+uint32_t tsense_sum = 0;
+uint32_t tsense_n = 0;
+
+// factory calibration values of the STM32L0 (RM0377 / DS10689), measured
+//  at VDDA = 3.0 V: VREFINT_CAL at 30 degC, TS_CAL1 at 30 degC, TS_CAL2 at 130 degC
+#define CAL_VREFINT  (*(const uint16_t *)0x1FF80078U)
+#define CAL_TS1      (*(const uint16_t *)0x1FF8007AU)
+#define CAL_TS2      (*(const uint16_t *)0x1FF8007EU)
+#define CAL_TS1_TEMP 30
+#define CAL_TS2_TEMP 130
 
 uint32_t value_adc;	// ADC1, 2 testing
 
@@ -523,7 +539,20 @@ void ADC_Read_values(uint16_t *bias, uint16_t *imon)
   HAL_ADC_Start(&hadc);
   ret += HAL_ADC_PollForConversion(&hadc, 100 /*timeout*/);
   *imon = HAL_ADC_GetValue(&hadc);
+  // internal channels, scanned after IN2 and IN3 (ascending channel number)
+  HAL_ADC_Start(&hadc);
+  ret += HAL_ADC_PollForConversion(&hadc, 100 /*timeout*/);
+  uint16_t vref = HAL_ADC_GetValue(&hadc);   // channel 17, VREFINT
+  HAL_ADC_Start(&hadc);
+  ret += HAL_ADC_PollForConversion(&hadc, 100 /*timeout*/);
+  uint16_t ts = HAL_ADC_GetValue(&hadc);     // channel 18, temperature sensor
   HAL_ADC_Stop(&hadc);
+  if (ret == 0)
+    {
+      vrefint_sum += vref;
+      tsense_sum  += ts;
+      tsense_n++;
+    }
   inputRegisters[R2_LED_BIAS_ADC_READ] = *bias;
   inputRegisters[R2_IMON_ADC_READ] = *imon;
   if(ret !=0)
@@ -1064,7 +1093,7 @@ static void MX_ADC_Init(void)
   hadc.Init.OversamplingMode = DISABLE;
   hadc.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV2;
   hadc.Init.Resolution = ADC_RESOLUTION_12B;
-  hadc.Init.SamplingTime = ADC_SAMPLETIME_1CYCLE_5;
+  hadc.Init.SamplingTime = ADC_SAMPLETIME_160CYCLES_5;
   hadc.Init.ScanConvMode = ADC_SCAN_DIRECTION_FORWARD;
   hadc.Init.DataAlign = ADC_DATAALIGN_RIGHT;
   hadc.Init.ContinuousConvMode = DISABLE;
@@ -1094,6 +1123,22 @@ static void MX_ADC_Init(void)
   /** Configure for the selected ADC regular channel to be converted.
   */
   sConfig.Channel = ADC_CHANNEL_3;
+  if (HAL_ADC_ConfigChannel(&hadc, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure for the selected ADC regular channel to be converted.
+  */
+  sConfig.Channel = ADC_CHANNEL_TEMPSENSOR;
+  if (HAL_ADC_ConfigChannel(&hadc, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure for the selected ADC regular channel to be converted.
+  */
+  sConfig.Channel = ADC_CHANNEL_VREFINT;
   if (HAL_ADC_ConfigChannel(&hadc, &sConfig) != HAL_OK)
   {
     Error_Handler();
@@ -1347,6 +1392,22 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+// MCU internal temperature in 0.1 degC from the averaged raw values.
+// The sensor reading is first rescaled to VDDA = 3.0 V (calibration
+//  conditions) using VREFINT, then interpolated between TS_CAL1 and TS_CAL2.
+// Note: this is the temperature of the MCU die, not of the LEDs.
+void update_temperature()
+{
+  if (tsense_n == 0 || vrefint_sum == 0 || CAL_TS2 == CAL_TS1)
+    return;
+  // sensor value as it would be at VDDA = 3.0 V, x16 for resolution
+  int32_t ts3v_x16 = (int32_t)((uint64_t)tsense_sum * CAL_VREFINT * 16 / vrefint_sum);
+  int32_t t_x10 = (ts3v_x16 - 16 * (int32_t)CAL_TS1) * 10 * (CAL_TS2_TEMP - CAL_TS1_TEMP)
+    / (16 * ((int32_t)CAL_TS2 - (int32_t)CAL_TS1)) + 10 * CAL_TS1_TEMP;
+  inputRegisters[R_TEMPERATURE] = (uint16_t)(int16_t)t_x10;
+  vrefint_sum = tsense_sum = tsense_n = 0;
+}
+
 // test for alarm in bias current too high.
 // condition:
 //  no LED enabled, but current
@@ -1417,6 +1478,8 @@ void StartDefaultTask(void const * argument)
 	test_for_alarm();
 	osDelay(25);
       }
+    // temperature: mean of the 40 reads above, updated about once per second
+    update_temperature();
     // osDelay(1000);
   }
   /* USER CODE END 5 */
